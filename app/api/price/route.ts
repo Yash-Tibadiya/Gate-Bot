@@ -4,11 +4,10 @@ import { getGateClient } from "@/lib/gateio";
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
   const pair = searchParams.get("pair") ?? "BTC/USDT";
-  const apiKey = searchParams.get("apiKey") ?? "";
-  const apiSecret = searchParams.get("apiSecret") ?? "";
 
   try {
-    const client = getGateClient(apiKey, apiSecret);
+    // Public endpoint — credentials not required
+    const client = getGateClient("", "");
     const ticker = await client.getTicker(pair);
     return NextResponse.json({
       pair,

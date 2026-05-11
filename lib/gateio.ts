@@ -83,7 +83,8 @@ export class GateIOClient {
 
   private getHeaders(method: string, path: string, queryString = "", body = "") {
     const timestamp = Math.floor(Date.now() / 1000);
-    const signature = sign(method, path, queryString, body, timestamp, this.apiSecret);
+    // Gate.io v4: signature URL must include the /api/v4 prefix
+    const signature = sign(method, `/api/v4${path}`, queryString, body, timestamp, this.apiSecret);
     return {
       "Content-Type": "application/json",
       KEY: this.apiKey,
@@ -96,16 +97,16 @@ export class GateIOClient {
     const gatePair = pair.replace("/", "_");
     const path = `/spot/tickers`;
     const qs = `currency_pair=${gatePair}`;
-    const headers = this.getHeaders("GET", path, qs);
-    const res = await this.client.get(`${path}?${qs}`, { headers });
+    // Public endpoint — no auth needed
+    const res = await this.client.get(`${path}?${qs}`);
     return res.data[0] as SpotTicker;
   }
 
   async getCurrencyPair(pair: string): Promise<CurrencyPair> {
     const gatePair = pair.replace("/", "_");
     const path = `/spot/currency_pairs/${gatePair}`;
-    const headers = this.getHeaders("GET", path);
-    const res = await this.client.get(path, { headers });
+    // Public endpoint — no auth needed
+    const res = await this.client.get(path);
     return res.data as CurrencyPair;
   }
 
@@ -113,8 +114,14 @@ export class GateIOClient {
     const path = `/spot/orders`;
     const body = JSON.stringify(order);
     const headers = this.getHeaders("POST", path, "", body);
-    const res = await this.client.post(path, order, { headers });
-    return res.data as OrderResponse;
+    try {
+      const res = await this.client.post(path, order, { headers });
+      return res.data as OrderResponse;
+    } catch (err: any) {
+      const data = err?.response?.data;
+      const msg = data?.message || data?.label || err.message;
+      throw new Error(`Gate.io order error: ${msg} | sent: ${body}`);
+    }
   }
 
   async getOrder(orderId: string, pair: string): Promise<OrderResponse> {
@@ -133,6 +140,62 @@ export class GateIOClient {
     const headers = this.getHeaders("DELETE", path, qs);
     const res = await this.client.delete(`${path}?${qs}`, { headers });
     return res.data as OrderResponse;
+  }
+
+  async placePriceTrigger(params: {
+    pair: string;
+    triggerPrice: string;
+    rule: "<=" | ">=";
+    side: "buy" | "sell";
+    amount: string;
+    execPrice: string;
+    expirationSec?: number;
+  }): Promise<{ id: number }> {
+    const gatePair = params.pair.replace("/", "_");
+    const body = {
+      trigger: {
+        price: params.triggerPrice,
+        rule: params.rule,
+        expiration: params.expirationSec ?? 86400,
+      },
+      put: {
+        type: "limit",
+        side: params.side,
+        price: params.execPrice,
+        amount: params.amount,
+        account: "normal",
+        time_in_force: "gtc",
+      },
+      market: gatePair,
+    };
+    const path = `/spot/price_orders`;
+    const json = JSON.stringify(body);
+    const headers = this.getHeaders("POST", path, "", json);
+    try {
+      const res = await this.client.post(path, body, { headers });
+      return res.data as { id: number };
+    } catch (err: any) {
+      const data = err?.response?.data;
+      const msg = data?.message || data?.label || err.message;
+      throw new Error(`Gate.io trigger error: ${msg} | sent: ${json}`);
+    }
+  }
+
+  async getPriceTrigger(id: string | number): Promise<{ id: number; status: string; fired_order_id?: string }> {
+    const path = `/spot/price_orders/${id}`;
+    const headers = this.getHeaders("GET", path);
+    const res = await this.client.get(path, { headers });
+    return res.data;
+  }
+
+  async cancelPriceTrigger(id: string | number): Promise<void> {
+    const path = `/spot/price_orders/${id}`;
+    const headers = this.getHeaders("DELETE", path);
+    try {
+      await this.client.delete(path, { headers });
+    } catch {
+      // silent — may already be fired/cancelled
+    }
   }
 
   async getSpotBalance(currency: string): Promise<string> {

@@ -203,18 +203,38 @@ class BotEngine extends EventEmitter {
 
     const buyPrice = this.currentPrice;
     const gatePair = config.pair.replace("/", "_");
-    const baseAmount = this.roundTo(config.orderSizeUSD / buyPrice, this.amountPrecision);
+
+    // Gate.io market BUY: `amount` is the QUOTE currency amount (USDT).
+    // Round to 2 decimals (standard USDT precision).
+    const quoteAmount = this.roundTo(config.orderSizeUSD, 2);
 
     const buyOrderRes = await this.client!.placeOrder({
       currency_pair: gatePair,
       type: "market",
       side: "buy",
-      amount: String(baseAmount),
+      amount: String(quoteAmount),
+      time_in_force: "ioc",
     });
 
-    const filledBuyPrice = parseFloat(buyOrderRes.avg_deal_price || buyOrderRes.price || String(buyPrice));
-    const filledAmount = parseFloat(buyOrderRes.amount);
-    const buyUsdValue = filledAmount * filledBuyPrice;
+    const filledBuyPrice = parseFloat(buyOrderRes.avg_deal_price || buyOrderRes.fill_price || String(buyPrice));
+    const filledTotal = parseFloat(buyOrderRes.filled_total || String(quoteAmount));
+
+    // Base coin received (gross, before fee)
+    const grossBase = filledBuyPrice > 0 ? filledTotal / filledBuyPrice : 0;
+
+    // Gate.io takes trading fee out of the BASE coin on a market buy.
+    // Subtract the fee if it was paid in base currency; otherwise (e.g. paid in GT/POINT) no deduction.
+    const baseCurrency = config.pair.split("/")[0];
+    const feePaid = parseFloat(buyOrderRes.fee || "0");
+    const feeCurrency = buyOrderRes.fee_currency || "";
+    // If fee info is missing, apply a safety 0.2% buffer so we never oversell.
+    const netBase = feePaid > 0
+      ? (feeCurrency === baseCurrency ? grossBase - feePaid : grossBase)
+      : grossBase * 0.998;
+
+    // Round DOWN to amount precision — never sell more than we hold.
+    const filledAmount = this.floorTo(netBase, this.amountPrecision);
+    const buyUsdValue = filledTotal || (filledAmount * filledBuyPrice);
 
     const buyRecord: TradeRecord = {
       id: `${cycleId}-buy`,
@@ -237,6 +257,13 @@ class BotEngine extends EventEmitter {
     // --- PLACE TP LIMIT SELL ---
     const tpPrice = this.roundTo(filledBuyPrice + config.takeProfit, this.pricePrecision);
     const slTrigger = this.roundTo(filledBuyPrice - config.stopLoss, this.pricePrecision);
+    // Limit sell price for the SL trigger order — placed below trigger so it fills
+    // (acts as market-on-stop). Slip = max(SL * 0.5, 1 tick).
+    const tickSize = Math.pow(10, -this.pricePrecision);
+    const slExecPrice = this.roundTo(
+      Math.max(slTrigger - Math.max(config.stopLoss * 0.5, tickSize * 5), tickSize),
+      this.pricePrecision,
+    );
 
     const tpOrderRes = await this.client!.placeOrder({
       currency_pair: gatePair,
@@ -249,14 +276,30 @@ class BotEngine extends EventEmitter {
 
     this.state.currentOrderId = tpOrderRes.id;
 
-    // --- MONITOR PRICE FOR SL ---
-    const sellRecord = await this.monitorForExit(
+    // --- PLACE SL PRICE-TRIGGERED ORDER ---
+    let slTriggerId: number | null = null;
+    try {
+      const trigger = await this.client!.placePriceTrigger({
+        pair: config.pair,
+        triggerPrice: String(slTrigger),
+        rule: "<=",
+        side: "sell",
+        amount: String(filledAmount),
+        execPrice: String(slExecPrice),
+      });
+      slTriggerId = trigger.id;
+    } catch (err) {
+      // If trigger placement fails, cancel the TP and abort the cycle
+      try { await this.client!.cancelOrder(tpOrderRes.id, config.pair); } catch {}
+      throw err;
+    }
+
+    // --- WAIT FOR EITHER TO FIRE ---
+    const sellRecord = await this.waitForExit(
       cycleId,
       tpOrderRes.id,
-      filledAmount,
+      slTriggerId,
       filledBuyPrice,
-      tpPrice,
-      slTrigger,
       gatePair,
     );
 
@@ -269,79 +312,81 @@ class BotEngine extends EventEmitter {
     this.emit("volumeUpdate", this.state.volumeCompleted);
   }
 
-  private async monitorForExit(
+  private async waitForExit(
     cycleId: number,
     tpOrderId: string,
-    amount: number,
+    slTriggerId: number,
     entryPrice: number,
-    tpPrice: number,
-    slPrice: number,
     gatePair: string,
   ): Promise<TradeRecord> {
     const config = this.state.config!;
 
     return new Promise((resolve, reject) => {
-      const checkInterval = setInterval(async () => {
+      const interval = setInterval(async () => {
         if (this.stopRequested) {
-          clearInterval(checkInterval);
+          clearInterval(interval);
           try { await this.client!.cancelOrder(tpOrderId, config.pair); } catch {}
+          try { await this.client!.cancelPriceTrigger(slTriggerId); } catch {}
           reject(new Error("Bot stopped"));
           return;
         }
 
         try {
-          // First: check if TP order was filled on exchange
+          // 1) Check if the TP limit filled
           const tpOrder = await this.client!.getOrder(tpOrderId, config.pair);
           if (tpOrder.status === "closed") {
-            clearInterval(checkInterval);
+            clearInterval(interval);
+            try { await this.client!.cancelPriceTrigger(slTriggerId); } catch {}
+
             const sellPrice = parseFloat(tpOrder.avg_deal_price || tpOrder.price);
-            const usdValue = parseFloat(tpOrder.amount) * sellPrice;
-            const pnl = (sellPrice - entryPrice) * parseFloat(tpOrder.amount);
+            const filledBase = parseFloat(tpOrder.amount);
             resolve({
               id: `${cycleId}-sell`,
               cycleId,
               timestamp: Date.now(),
               side: "sell",
               price: sellPrice,
-              amount: parseFloat(tpOrder.amount),
-              usdValue,
+              amount: filledBase,
+              usdValue: filledBase * sellPrice,
               status: "tp_hit",
               orderId: tpOrderId,
-              pnl,
+              pnl: (sellPrice - entryPrice) * filledBase,
             });
             return;
           }
 
-          // Second: check SL via current price
-          if (this.currentPrice > 0 && this.currentPrice <= slPrice) {
-            clearInterval(checkInterval);
+          // 2) Check if the SL trigger fired
+          const trigger = await this.client!.getPriceTrigger(slTriggerId);
+          if (trigger.status === "finish" || trigger.status === "succeeded") {
+            clearInterval(interval);
             try { await this.client!.cancelOrder(tpOrderId, config.pair); } catch {}
-            // place market sell
-            const slOrderRes = await this.client!.placeOrder({
-              currency_pair: gatePair,
-              type: "market",
-              side: "sell",
-              amount: String(amount),
-            });
-            const sellPrice = parseFloat(slOrderRes.avg_deal_price || slOrderRes.price || String(this.currentPrice));
-            const usdValue = parseFloat(slOrderRes.amount) * sellPrice;
-            const pnl = (sellPrice - entryPrice) * parseFloat(slOrderRes.amount);
+
+            // Pull the fired order to get actual fill price
+            let sellPrice = this.currentPrice;
+            let filledBase = 0;
+            if (trigger.fired_order_id) {
+              try {
+                const firedOrder = await this.client!.getOrder(trigger.fired_order_id, config.pair);
+                sellPrice = parseFloat(firedOrder.avg_deal_price || firedOrder.fill_price || firedOrder.price);
+                filledBase = parseFloat(firedOrder.amount);
+              } catch {}
+            }
             resolve({
               id: `${cycleId}-sell`,
               cycleId,
               timestamp: Date.now(),
               side: "sell",
               price: sellPrice,
-              amount: parseFloat(slOrderRes.amount),
-              usdValue,
+              amount: filledBase,
+              usdValue: filledBase * sellPrice,
               status: "sl_hit",
-              orderId: slOrderRes.id,
-              pnl,
+              orderId: trigger.fired_order_id ?? String(slTriggerId),
+              pnl: (sellPrice - entryPrice) * filledBase,
             });
           }
         } catch (err: any) {
-          if (err?.response?.status === 429) return; // rate limit, retry
-          clearInterval(checkInterval);
+          if (err?.response?.status === 429) return;
+          clearInterval(interval);
           reject(err);
         }
       }, 1000);
@@ -351,6 +396,11 @@ class BotEngine extends EventEmitter {
   private roundTo(value: number, decimals: number): number {
     const factor = Math.pow(10, decimals);
     return Math.round(value * factor) / factor;
+  }
+
+  private floorTo(value: number, decimals: number): number {
+    const factor = Math.pow(10, decimals);
+    return Math.floor(value * factor) / factor;
   }
 
   private sleep(ms: number) {
