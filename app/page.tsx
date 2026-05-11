@@ -1,63 +1,214 @@
-import Image from "next/image";
+"use client";
 
-export default function Home() {
+import { useState, useEffect, useCallback, useRef } from "react";
+import dynamic from "next/dynamic";
+import SettingsPanel from "@/components/SettingsPanel";
+import StatsPanel from "@/components/StatsPanel";
+import TradeTable from "@/components/TradeTable";
+import { BotConfig, TradeRecord } from "@/lib/bot-engine";
+import { Bot, RefreshCw } from "lucide-react";
+
+const PriceChart = dynamic(() => import("@/components/PriceChart"), { ssr: false });
+
+interface BotStateSnapshot {
+  status: string;
+  volumeCompleted: number;
+  volumeTarget: number;
+  cycleCount: number;
+  totalPnl: number;
+  tradeCount: number;
+  errorMessage?: string;
+  startTime?: number;
+  trades: TradeRecord[];
+  config?: BotConfig;
+}
+
+const INITIAL_STATE: BotStateSnapshot = {
+  status: "idle",
+  volumeCompleted: 0,
+  volumeTarget: 0,
+  cycleCount: 0,
+  totalPnl: 0,
+  tradeCount: 0,
+  trades: [],
+};
+
+export default function Dashboard() {
+  const [botState, setBotState] = useState<BotStateSnapshot>(INITIAL_STATE);
+  const [currentPrice, setCurrentPrice] = useState(0);
+  const [activePair, setActivePair] = useState("BTC/USDT");
+  const [isLoading, setIsLoading] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const pollStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/status");
+      if (!res.ok) return;
+      const data = await res.json();
+      setBotState(data);
+    } catch {}
+  }, []);
+
+  // Poll bot status every 2 seconds
+  useEffect(() => {
+    pollStatus();
+    pollRef.current = setInterval(pollStatus, 2000);
+    return () => { if (pollRef.current) clearInterval(pollRef.current); };
+  }, [pollStatus]);
+
+  // WebSocket for live price display
+  useEffect(() => {
+    const connectWs = () => {
+      const gatePair = activePair.replace("/", "_");
+      const ws = new WebSocket("wss://api.gateio.ws/ws/v4/");
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({
+          time: Math.floor(Date.now() / 1000),
+          channel: "spot.tickers",
+          event: "subscribe",
+          payload: [gatePair],
+        }));
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.event === "update" && msg.result?.last) {
+            setCurrentPrice(parseFloat(msg.result.last));
+          }
+        } catch {}
+      };
+
+      ws.onclose = () => setTimeout(connectWs, 3000);
+    };
+
+    connectWs();
+    return () => wsRef.current?.close();
+  }, [activePair]);
+
+  const handleStart = async (config: BotConfig) => {
+    setIsLoading(true);
+    setActivePair(config.pair);
+    try {
+      const res = await fetch("/api/bot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "start", config }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      await pollStatus();
+    } catch (err: any) {
+      setBotState((prev) => ({ ...prev, status: "error", errorMessage: err.message }));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleStop = async () => {
+    setIsLoading(true);
+    try {
+      await fetch("/api/bot", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "stop" }),
+      });
+      await pollStatus();
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const isRunning = botState.status === "running";
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the page.tsx file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      {/* Header */}
+      <header className="border-b border-zinc-800 bg-zinc-900/80 backdrop-blur-sm sticky top-0 z-50">
+        <div className="max-w-[1600px] mx-auto px-6 py-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-linear-to-br from-blue-500 to-emerald-500 flex items-center justify-center">
+              <Bot size={20} className="text-white" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold text-white leading-none">GateIO Volume Bot</h1>
+              <p className="text-xs text-zinc-500 mt-0.5">Automated volume generation · Spot trading</p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4">
+            {/* Live price badge */}
+            <div className="flex items-center gap-2 bg-zinc-800 border border-zinc-700 rounded-lg px-3 py-1.5">
+              <div className={`w-2 h-2 rounded-full ${currentPrice > 0 ? "bg-emerald-400 animate-pulse" : "bg-zinc-600"}`} />
+              <span className="text-sm font-mono font-semibold">
+                {currentPrice > 0
+                  ? `${activePair}  $${currentPrice.toLocaleString("en-US", {
+                      minimumFractionDigits: currentPrice < 1 ? 6 : 2,
+                      maximumFractionDigits: currentPrice < 1 ? 6 : 2,
+                    })}`
+                  : "Connecting…"}
+              </span>
+            </div>
+
+            <button
+              onClick={pollStatus}
+              className="p-2 hover:bg-zinc-800 rounded-lg transition-colors text-zinc-400 hover:text-zinc-200"
+              title="Refresh status"
             >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
-            >
-              Learning
-            </a>{" "}
-            center.
-          </p>
+              <RefreshCw size={15} />
+            </button>
+          </div>
         </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={16}
+      </header>
+
+      {/* Main layout */}
+      <main className="max-w-[1600px] mx-auto px-6 py-6">
+        <div className="grid grid-cols-1 xl:grid-cols-[380px_1fr] gap-6">
+          {/* Left: Settings */}
+          <div className="space-y-4">
+            <SettingsPanel
+              onStart={handleStart}
+              onStop={handleStop}
+              isRunning={isRunning}
+              isLoading={isLoading}
+              errorMessage={botState.errorMessage}
             />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+
+            {/* Quick guide */}
+            <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 text-xs text-zinc-500 space-y-2">
+              <p className="font-semibold text-zinc-400 uppercase tracking-wide text-[11px]">How it works</p>
+              <ul className="space-y-1.5">
+                <li>① Bot buys at current market price</li>
+                <li>② Places limit sell at <span className="text-zinc-300">entry + TP offset</span></li>
+                <li>③ Monitors price via WebSocket for SL</li>
+                <li>④ If price drops to <span className="text-zinc-300">entry − SL</span> → market sell</li>
+                <li>⑤ Repeats cycles until volume target reached</li>
+              </ul>
+            </div>
+          </div>
+
+          {/* Right: Stats + Chart + Trades */}
+          <div className="space-y-6">
+            <StatsPanel
+              status={botState.status}
+              volumeCompleted={botState.volumeCompleted}
+              volumeTarget={botState.volumeTarget}
+              cycleCount={botState.cycleCount}
+              totalPnl={botState.totalPnl}
+              tradeCount={botState.tradeCount}
+              currentPrice={currentPrice}
+              pair={activePair}
+              startTime={botState.startTime}
+            />
+
+            <PriceChart pair={activePair} height={320} />
+
+            <TradeTable trades={botState.trades} />
+          </div>
         </div>
       </main>
     </div>
