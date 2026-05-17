@@ -193,8 +193,15 @@ export class GateIOClient {
     const headers = this.getHeaders("DELETE", path);
     try {
       await this.client.delete(path, { headers });
-    } catch {
-      // silent — may already be fired/cancelled
+    } catch (err: any) {
+      // 400 with label "AUTO_TRIGGER_NOT_FOUND" or already terminated → fine to ignore.
+      // Anything else, re-throw so we can see it.
+      const label = err?.response?.data?.label || "";
+      const status = err?.response?.status;
+      const terminal = ["AUTO_TRIGGER_NOT_FOUND", "ORDER_NOT_FOUND", "ORDER_FINISHED"];
+      if (status === 404 || terminal.includes(label)) return;
+      const msg = err?.response?.data?.message || label || err.message;
+      throw new Error(`cancelPriceTrigger(${id}) failed: ${msg}`);
     }
   }
 

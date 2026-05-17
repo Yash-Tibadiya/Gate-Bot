@@ -2,6 +2,12 @@
   "name": "gate",
   "version": "0.1.0",
   "private": true,
+  "pnpm": {
+    "allowBuilds": {
+      "sharp": true,
+      "unrs-resolver": true
+    }
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",

@@ -6,7 +6,8 @@
       "Bash(npx tsc *)",
       "Bash(npm run *)",
       "Bash(curl -s http://localhost:3000)",
-      "PowerShell(Get-ChildItem -Path \"D:\\\\gate\" -Recurse -File | Where-Object { $_.FullName -notmatch 'node_modules|\\\\.next|\\\\.git' } | Select-Object -ExpandProperty FullName | Sort-Object)"
+      "PowerShell(Get-ChildItem -Path \"D:\\\\gate\" -Recurse -File | Where-Object { $_.FullName -notmatch 'node_modules|\\\\.next|\\\\.git' } | Select-Object -ExpandProperty FullName | Sort-Object)",
+      "Bash(npx eslint *)"
     ]
   }
 }

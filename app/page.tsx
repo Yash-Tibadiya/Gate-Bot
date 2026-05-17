@@ -182,10 +182,10 @@ export default function Dashboard() {
             <div className="bg-zinc-900 border border-zinc-800 rounded-xl p-4 text-xs text-zinc-500 space-y-2">
               <p className="font-semibold text-zinc-400 uppercase tracking-wide text-[11px]">How it works</p>
               <ul className="space-y-1.5">
-                <li>① Bot buys at current market price</li>
-                <li>② Places limit sell at <span className="text-zinc-300">entry + TP offset</span></li>
-                <li>③ Monitors price via WebSocket for SL</li>
-                <li>④ If price drops to <span className="text-zinc-300">entry − SL</span> → market sell</li>
+                <li>① Places <span className="text-zinc-300">limit BUY</span> at the running price</li>
+                <li>② Waits for it to fill — re-prices if the market moves away</li>
+                <li>③ Places <span className="text-zinc-300">limit SELL</span> at entry + TP offset</li>
+                <li>④ If price falls to <span className="text-zinc-300">entry − SL</span> → market sell (safety)</li>
                 <li>⑤ Repeats cycles until volume target reached</li>
               </ul>
             </div>

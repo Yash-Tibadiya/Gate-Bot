@@ -20,6 +20,12 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      if (engine.getState().status === "running") {
+        return NextResponse.json(
+          { error: "Bot is already running. Stop it first." },
+          { status: 409 }
+        );
+      }
       await engine.start({ ...config, apiKey, apiSecret });
       return NextResponse.json({ success: true, status: engine.getState().status });
     }
